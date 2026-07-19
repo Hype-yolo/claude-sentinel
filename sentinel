@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Claude 流量哨兵 · 开关
+#   sentinel on      接入哨兵(Claude→mitmproxy:7898→sing-box:7899),起仪表盘
+#   sentinel off     还原(Claude→sing-box:7899 直连),停哨兵
+#   sentinel status  查看状态
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+SETTINGS="$HOME/.claude/settings.json"
+STATE="$HOME/.claude-sentinel"
+LOG="$STATE/log.jsonl"
+CA="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+MITM_PID="$STATE/mitm.pid"; SRV_PID="$STATE/server.pid"
+DASH="http://127.0.0.1:7860"
+mkdir -p "$STATE"
+
+set_proxy() { # $1=port  $2=ca_or_empty
+  python3 - "$SETTINGS" "$1" "${2:-}" <<'PY'
+import json,sys
+f,port,ca=sys.argv[1],sys.argv[2],sys.argv[3]
+d=json.load(open(f)); e=d.setdefault("env",{})
+e["HTTPS_PROXY"]=f"http://127.0.0.1:{port}"
+e["HTTP_PROXY"]=f"http://127.0.0.1:{port}"
+if ca: e["NODE_EXTRA_CA_CERTS"]=ca
+else: e.pop("NODE_EXTRA_CA_CERTS",None)
+json.dump(d,open(f,"w"),ensure_ascii=False,indent=2); open(f,"a").write("\n")
+PY
+}
+kill_pid(){ [ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null || true; rm -f "$1"; }
+running(){ [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+case "${1:-}" in
+  on)
+    if ! command -v mitmdump >/dev/null; then echo "❌ 没装 mitmproxy:brew install mitmproxy"; exit 1; fi
+    : > "$LOG"  # 清空上次日志
+    echo "▶ 启动哨兵…"
+    mitmdump -q -s "$DIR/sentinel_addon.py" \
+      --mode "upstream:http://127.0.0.1:7899" \
+      --listen-host 127.0.0.1 --listen-port 7898 \
+      >"$STATE/mitm.out" 2>&1 &
+    echo $! > "$MITM_PID"
+    # 等 mitmproxy 生成 CA
+    for i in $(seq 1 20); do [ -f "$CA" ] && break; sleep 0.3; done
+    if [ ! -f "$CA" ]; then echo "⚠️ 没等到 mitmproxy CA($CA),看 $STATE/mitm.out"; fi
+    python3 "$DIR/server.py" >"$STATE/server.out" 2>&1 &
+    echo $! > "$SRV_PID"
+    set_proxy 7898 "$CA"
+    ( sleep 1 && open "$DASH" ) >/dev/null 2>&1 &
+    echo ""
+    echo "✅ 哨兵已接入。Claude 现在会经 mitmproxy(7898)→ 你的 sing-box(7899),出口 IP 不变。"
+    echo "👉 下一步(必须):【新开一个 Claude Code 会话】才会走哨兵(代理是启动时读的)。"
+    echo "📊 仪表盘:$DASH  ← 发一句话后刷新即可看到那次请求的体检"
+    echo "🔻 用完关闭:sentinel off"
+    ;;
+  off)
+    echo "▶ 关闭哨兵,还原直连…"
+    kill_pid "$MITM_PID"; kill_pid "$SRV_PID"
+    set_proxy 7899 ""
+    echo "✅ 已还原:Claude → sing-box(7899) 直连。sing-box 配置一字未动。"
+    echo "👉 【新开一个 Claude Code 会话】即恢复原路。"
+    ;;
+  status)
+    running "$MITM_PID" && echo "mitmproxy: 运行中 (PID $(cat "$MITM_PID"))" || echo "mitmproxy: 未运行"
+    running "$SRV_PID"  && echo "仪表盘:   运行中 $DASH" || echo "仪表盘:   未运行"
+    echo -n "当前代理指向: "; python3 -c "import json;print(json.load(open('$SETTINGS'))['env'].get('HTTPS_PROXY'))"
+    echo -n "已监测请求数: "; [ -f "$LOG" ] && wc -l < "$LOG" | tr -d ' ' || echo 0
+    ;;
+  *)
+    echo "用法: sentinel on|off|status"; exit 1;;
+esac
