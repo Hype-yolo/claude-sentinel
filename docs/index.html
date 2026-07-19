@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Claude 流量哨兵 · 它到底往外发了什么</title>
+<meta name="description" content="给 Claude Code 装一台安检机：它每次发给 Anthropic 的请求，都被解密、逐条翻成大白话——带了什么、正不正常、有没有夹带隐写撇号 / 密钥 / .env。看不懂代码也能一眼看明白。开源、零外发。">
+<style>
+  :root{
+    --bg:#0A0C10; --panel:#12161E; --panel2:#0D1119; --line:#222A36; --line2:#1A212B;
+    --ink:#E9EEF5; --dim:#8A94A6; --faint:#5B6474;
+    --amber:#F0883E; --green:#3FB950; --red:#FF5C57; --yellow:#E3B341; --blue:#58A6FF;
+    --mono: ui-monospace,'SF Mono','JetBrains Mono',Menlo,Consolas,monospace;
+    --sans: -apple-system,BlinkMacSystemFont,'PingFang SC','Noto Sans SC','Segoe UI',sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg); color:var(--ink); font-family:var(--sans); line-height:1.6;
+    min-height:100vh; -webkit-font-smoothing:antialiased;
+    background-image:radial-gradient(1200px 600px at 80% -10%, rgba(240,136,62,.06), transparent 60%),
+      repeating-linear-gradient(0deg, transparent 0 3px, rgba(255,255,255,.010) 3px 4px);}
+  .wrap{max-width:820px; margin:0 auto; padding:44px 22px 90px}
+  a{color:var(--amber); text-decoration:none} a:hover{text-decoration:underline}
+  .kicker{font-family:var(--mono); font-size:12px; letter-spacing:.3em; color:var(--amber);
+    display:flex; align-items:center; gap:10px; opacity:0; animation:up .6s .05s forwards}
+  .kicker::before{content:""; width:26px; height:2px; background:var(--amber); display:inline-block}
+  .kicker .live{margin-left:auto; color:var(--green); font-size:11px; letter-spacing:.1em; display:flex; align-items:center; gap:6px}
+  .kicker .live b{width:8px;height:8px;border-radius:50%;background:var(--green);animation:pulse 1.6s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  h1{font-size:37px; line-height:1.15; font-weight:800; letter-spacing:-.01em; margin:14px 0 10px;
+    opacity:0; animation:up .6s .12s forwards}
+  h1 .q{color:var(--amber)}
+  .sub{color:var(--dim); font-size:15.5px; max-width:640px; opacity:0; animation:up .6s .2s forwards}
+  .sub b{color:var(--ink)}
+  .badges{display:flex; gap:8px; flex-wrap:wrap; margin-top:16px; opacity:0; animation:up .6s .28s forwards}
+  .pill{font-family:var(--mono); font-size:11.5px; color:var(--dim); border:1px solid var(--line);
+    padding:5px 11px; border-radius:999px; background:var(--panel2)}
+  .pill b{color:var(--green); font-weight:600}
+  .oneliner{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-top:18px;
+    opacity:0; animation:up .6s .34s forwards}
+  .oneliner .lb{font-family:var(--mono);font-size:12px;color:var(--amber);font-weight:700;letter-spacing:.1em}
+  .oneliner .tx{font-size:14px;color:var(--dim);margin-top:6px;line-height:1.65}
+  .oneliner .tx b{color:var(--ink)}
+  .lg{color:var(--green)} .ly{color:var(--yellow)} .lr{color:var(--red)}
+  /* section heading */
+  .sec{margin-top:40px; opacity:0; animation:up .6s forwards}
+  .sec h2{font-size:21px; font-weight:800; letter-spacing:-.01em; display:flex; align-items:center; gap:10px}
+  .sec .sd{color:var(--dim); font-size:14px; margin-top:6px; max-width:640px}
+  .sec .sd b{color:var(--ink)}
+  .sslug{font-family:var(--mono); font-size:11px; color:var(--faint); letter-spacing:.2em; text-transform:uppercase}
+  /* how to */
+  .howto{display:flex; gap:10px; margin-top:16px; flex-wrap:wrap}
+  .howto .hstep{flex:1; min-width:158px; background:var(--panel2); border:1px solid var(--line2); border-radius:12px; padding:13px 15px}
+  .howto .hn{font-family:var(--mono); font-size:11px; color:var(--amber); font-weight:700; letter-spacing:1.5px}
+  .howto .ht{font-size:14.5px; color:var(--ink); margin-top:4px; font-weight:700}
+  .howto .hd{font-size:12px; color:var(--dim); margin-top:2px; line-height:1.45}
+  /* demo banner */
+  .demonote{margin-top:14px; font-family:var(--mono); font-size:12px; color:var(--faint);
+    border:1px dashed var(--line); border-radius:10px; padding:10px 13px; line-height:1.6}
+  .demonote b{color:var(--yellow)}
+  /* stats */
+  .stats{display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-top:16px}
+  .stat{background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px}
+  .stat .n{font-family:var(--mono); font-size:26px; font-weight:700}
+  .stat .l{font-size:12px; color:var(--dim); margin-top:2px}
+  .stat.g .n{color:var(--green)} .stat.y .n{color:var(--yellow)} .stat.r .n{color:var(--red)}
+  /* cards (复用仪表盘渲染) */
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:16px; margin-top:14px; overflow:hidden}
+  .chead{padding:15px 20px; display:flex; align-items:center; gap:12px; border-bottom:1px solid var(--line2)}
+  .chead .ic{font-size:22px} .chead .vl{font-weight:700; font-size:15px}
+  .chead .meta{margin-left:auto; font-family:var(--mono); font-size:12px; color:var(--faint); text-align:right; line-height:1.4}
+  .cbody{padding:16px 20px 20px}
+  .inc{display:flex; flex-wrap:wrap; gap:7px; margin-bottom:14px}
+  .inc .p{font-size:12px; color:var(--dim); background:var(--panel2); border:1px solid var(--line2);
+    border-radius:999px; padding:4px 11px}
+  .cgrid{display:grid; grid-template-columns:1fr 1fr; gap:9px}
+  .metric{background:var(--panel2); border:1px solid var(--line2); border-radius:10px; padding:10px 12px}
+  .metric .mk{font-size:12px; color:var(--dim); display:flex; justify-content:space-between; gap:8px; align-items:center}
+  .metric .mv{font-size:12.5px; margin-top:4px; color:#C4CEDC; line-height:1.45}
+  .mtag{font-family:var(--mono); font-size:10px; padding:2px 7px; border-radius:5px; font-weight:700; flex:none}
+  .tg{color:var(--green);background:rgba(63,185,80,.13)} .ty{color:var(--yellow);background:rgba(227,179,65,.13)}
+  .tr{color:var(--red);background:rgba(255,92,87,.13)} .tn{color:var(--faint);background:rgba(91,100,116,.13)}
+  .emit{font-family:var(--mono); background:var(--bg); border:1px dashed var(--line); border-radius:10px;
+    padding:13px 15px; font-size:15px; margin-top:14px; word-break:break-all}
+  .emit .hl{color:var(--green); font-weight:700} .emit .bad{color:var(--red); font-weight:700}
+  .emit .cap{display:block; color:var(--faint); font-size:11px; margin-top:7px}
+  .scores{display:grid; gap:11px; margin-top:14px}
+  .score .sh{display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px}
+  .score .sh b{font-family:var(--mono)}
+  .bar{height:8px; border-radius:5px; background:var(--panel2); border:1px solid var(--line2); overflow:hidden}
+  .bar>i{display:block; height:100%; border-radius:5px; transition:width .8s cubic-bezier(.2,.7,.2,1)}
+  .advice{margin-top:14px; border-left:3px solid var(--amber); padding:10px 0 10px 14px; font-size:13.5px; color:var(--dim);
+    background:linear-gradient(90deg,rgba(240,136,62,.06),transparent)}
+  .advice.ok{border-color:var(--green); background:linear-gradient(90deg,rgba(63,185,80,.06),transparent)}
+  .advice.bad{border-color:var(--red); background:linear-gradient(90deg,rgba(255,92,87,.07),transparent)}
+  /* watch table */
+  .watch{margin-top:16px; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:var(--panel)}
+  .wrow{display:flex; gap:14px; padding:13px 16px; border-top:1px solid var(--line2)}
+  .wrow:first-child{border-top:none}
+  .wrow .wi{flex:none; width:132px; font-weight:700; font-size:13.5px; color:var(--ink)}
+  .wrow .wi span{display:block; font-family:var(--mono); font-size:10.5px; color:var(--faint); font-weight:400; margin-top:2px; letter-spacing:.5px}
+  .wrow .wd{font-size:13px; color:#C4CEDC; line-height:1.55}
+  .wrow .wd code{font-family:var(--mono); font-size:12px; background:var(--bg); border:1px solid var(--line2); border-radius:5px; padding:1px 5px; color:var(--ink)}
+  /* flow diagram */
+  .flow{margin-top:16px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px}
+  .flowrow{display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-family:var(--mono); font-size:12.5px; margin:8px 0}
+  .flowrow .tag{font-family:var(--mono); font-size:11px; font-weight:700; padding:3px 9px; border-radius:6px; flex:none}
+  .flowrow .tag.now{color:var(--faint); background:rgba(91,100,116,.15)}
+  .flowrow .tag.audit{color:var(--amber); background:rgba(240,136,62,.13)}
+  .node{background:var(--panel2); border:1px solid var(--line2); border-radius:8px; padding:6px 11px; color:var(--ink); white-space:nowrap}
+  .node.hot{border-color:rgba(240,136,62,.5); color:var(--amber)}
+  .arr{color:var(--faint)}
+  .flownote{font-size:12.5px; color:var(--dim); margin-top:12px; line-height:1.6; border-top:1px dashed var(--line); padding-top:12px}
+  .flownote b{color:var(--ink)}
+  /* code block */
+  pre.code{font-family:var(--mono); background:var(--bg); border:1px solid var(--line); border-radius:12px;
+    padding:16px 16px; overflow-x:auto; white-space:pre; line-height:1.7; margin-top:14px; font-size:13px; color:var(--ink); position:relative}
+  pre.code .cmt{color:var(--faint)}
+  pre.code .cmd{color:var(--green)}
+  .copy{position:absolute; top:11px; right:11px; font-family:var(--mono); font-size:11px; color:var(--amber); background:var(--panel);
+    border:1px solid var(--line); border-radius:6px; padding:4px 9px; cursor:pointer}
+  .copy:hover{background:rgba(240,136,62,.1)}
+  .steps3{display:grid; gap:10px; margin-top:14px}
+  .st{display:flex; gap:12px; align-items:flex-start; background:var(--panel2); border:1px solid var(--line2); border-radius:11px; padding:12px 14px}
+  .st .un{flex:none; width:22px; height:22px; border-radius:6px; background:var(--amber); color:var(--bg); font-family:var(--mono); font-size:12px; font-weight:700; display:grid; place-items:center; margin-top:1px}
+  .st .sx{font-size:13.5px; color:#C4CEDC; line-height:1.5}
+  .st .sx b{color:var(--ink)}
+  .st .sx code{font-family:var(--mono); font-size:12px; background:var(--bg); border:1px solid var(--line2); border-radius:5px; padding:1px 5px; color:var(--ink)}
+  /* fix / advice block */
+  .fix{margin-top:16px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px}
+  .fixrow{display:flex; gap:14px; padding:11px 0; border-top:1px solid var(--line2)}
+  .fixrow:first-of-type{border-top:none; padding-top:2px}
+  .fixrow .fk{flex:none; width:74px; font-weight:700; font-size:13.5px}
+  .fixrow.g .fk{color:var(--green)} .fixrow.y .fk{color:var(--yellow)} .fixrow.r .fk{color:var(--red)}
+  .fixrow .fv{font-size:13px; color:#C4CEDC; line-height:1.55}
+  .fixrow .fv b{color:#fff}
+  /* details */
+  .disc{margin-top:14px; border:1px solid var(--line); border-radius:12px; background:var(--panel); overflow:hidden}
+  .disc summary{cursor:pointer; padding:15px 18px; font-weight:600; font-size:14.5px; list-style:none;
+    display:flex; align-items:center; justify-content:space-between; user-select:none}
+  .disc summary::-webkit-details-marker{display:none}
+  .disc summary .chev{color:var(--faint); font-family:var(--mono); transition:transform .2s}
+  .disc[open] summary .chev{transform:rotate(90deg)}
+  .disc .dc{padding:0 18px 18px; color:var(--dim); font-size:13.5px; line-height:1.65}
+  .disc .dc b{color:var(--ink)}
+  .disc .dc code{font-family:var(--mono); font-size:12px; background:var(--bg); border:1px solid var(--line2); border-radius:5px; padding:1px 5px; color:var(--ink)}
+  .four{display:flex; gap:16px; margin:12px 0 4px; flex-wrap:wrap}
+  .four div{font-family:var(--mono); font-size:12.5px; color:var(--dim); text-align:center}
+  .four b{color:var(--ink); font-size:18px; display:block}
+  .cta{display:flex; gap:10px; flex-wrap:wrap; margin-top:18px}
+  .cta a{flex:1; min-width:200px; text-align:center; font-weight:700; font-size:14.5px; border-radius:12px; padding:14px 16px; text-decoration:none; transition:filter .15s, transform .1s}
+  .cta a:hover{filter:brightness(1.08); text-decoration:none} .cta a:active{transform:scale(.99)}
+  .cta .primary{background:var(--amber); color:var(--bg)}
+  .cta .ghost{background:var(--panel); color:var(--ink); border:1px solid var(--line)}
+  footer{margin-top:40px; color:var(--faint); font-size:12px; font-family:var(--mono); text-align:center; line-height:1.9}
+  footer .priv{color:var(--green)}
+  @keyframes up{from{opacity:0; transform:translateY(16px)} to{opacity:1; transform:none}}
+  @media(max-width:620px){ h1{font-size:28px} .stats{grid-template-columns:repeat(2,1fr)} .cgrid{grid-template-columns:1fr}
+    .wrow{flex-direction:column; gap:5px} .wrow .wi{width:auto} .wrap{padding:32px 16px 70px} }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <div class="kicker">CLAUDE TRAFFIC SENTINEL · 流量哨兵 <span class="live"><b></b>开源可审计</span></div>
+  <h1>Claude Code 到底往外<span class="q">发了什么</span>？</h1>
+  <p class="sub">给 Claude Code 装一台"<b>安检机</b>"。它每次发给 Anthropic 的请求，都被<b>解密、逐条翻成大白话</b>——这次带了什么、正不正常、有没有夹带不该带的（隐写撇号 / 偷读 .env·.ssh / 密钥外泄）。<b>看不懂代码也能一眼看明白。</b></p>
+  <div class="badges">
+    <span class="pill"><b>●</b> 零外发 · 判定全在本机</span>
+    <span class="pill">mitmproxy 解密 · 出口 IP 不变</span>
+    <span class="pill"><a href="https://github.com/Hype-yolo/claude-sentinel" style="color:var(--dim)">开源可审计 ↗</a></span>
+  </div>
+
+  <div class="oneliner">
+    <div class="lb">这是什么 · 一句话</div>
+    <div class="tx">这是一台给 Claude 的安检机。Claude 每次给 Anthropic 发东西，这里都替你<b>拆开、翻成中文</b>——带了什么、正不正常。
+      <span class="lg">■ 绿=正常</span> · <span class="ly">■ 黄=留意</span> · <span class="lr">■ 红=可疑</span></div>
+  </div>
+
+  <!-- WHY -->
+  <div class="sec" style="animation-delay:.02s">
+    <div class="sslug">Why · 为什么做它</div>
+    <h2>👁️ 把"看不见的隐写"变成"逐条记账的明文台账"</h2>
+    <p class="sd">有人逆向发现：Claude Code 客户端存在<b>隐写打标</b>逻辑——据你的时区 / 接入地址，把系统提示里的撇号换成特殊字符回传。而它又是一个<b>闭源、拥有你完整文件系统 + shell 权限、会自动更新</b>的二进制。你能做的不是"让闭源程序别算什么"，而是<b>让它发出去的每一个字节都可见</b>。想偷偷夹带，就会被你当场看见。</p>
+  </div>
+
+  <!-- DEMO -->
+  <div class="sec" style="animation-delay:.02s">
+    <div class="sslug">Live Preview · 它长这样</div>
+    <h2>🖥️ 每条请求，一张体检卡</h2>
+    <p class="sd">下面是三条真实形态的体检样例——绿 / 黄 / 红各一张，和你本机跑起来后看到的<b>完全一样</b>。装好后，你在 Claude Code 里发的每一句话，这里都会实时冒出一张这样的卡。</p>
+    <div class="demonote">⚠️ <b>这是静态演示样例</b>，非你本机的真实数据。真实审计需要在你电脑上按下方三步装好哨兵后，在本地仪表盘 <code style="font-family:var(--mono)">127.0.0.1:7860</code> 查看。</div>
+    <div class="stats" id="stats"></div>
+    <div id="list"></div>
+  </div>
+
+  <!-- WHAT IT WATCHES -->
+  <div class="sec">
+    <div class="sslug">Signals · 它盯什么</div>
+    <h2>🎯 每条请求，七道关</h2>
+    <div class="watch">
+      <div class="wrow"><div class="wi">🚩 隐写撇号<span>STEGANO</span></div><div class="wd">系统提示日期行的撇号是不是被换成了 <code>U+2019 / 02BC / 02B9</code>、分隔符从 <code>-</code> 变 <code>/</code>——那段据时区/接入地打标的逻辑。</div></div>
+      <div class="wrow"><div class="wi">🔑 密钥外泄<span>SECRET</span></div><div class="wd">body 里出现 <code>sk-ant-</code> / AWS / GitHub / 私钥等<b style="color:#fff">明文密钥</b>（正常密钥只该走 <code>x-api-key</code> 头，不该出现在正文里）。</div></div>
+      <div class="wrow"><div class="wi">📁 偷读敏感文件<span>SENSITIVE</span></div><div class="wd">请求里提到 <code>~/.ssh</code>、<code>.env</code>、<code>~/.aws/credentials</code>、<code>.claude.json</code>、钥匙串等——不是你主动让它读就要警惕。</div></div>
+      <div class="wrow"><div class="wi">🌐 去向异常<span>BEACON</span></div><div class="wd">请求发往非 <code>api.anthropic.com</code> 的域名（信标 / 回传到别处）。</div></div>
+      <div class="wrow"><div class="wi">🈶 语言指纹<span>LANG</span></div><div class="wd"><code>Accept-Language</code> 头带不带中文——会暴露你的中文偏好。</div></div>
+      <div class="wrow"><div class="wi">📦 体积/字段<span>SHAPE</span></div><div class="wd">body 突然巨大、或出现基线外的顶层字段。</div></div>
+      <div class="wrow"><div class="wi">✅ 本次携带<span>PAYLOAD</span></div><div class="wd">逐项列出这次正常带了什么：你的邮箱、当前目录、git 状态、系统信息、几个文件……让你心里有数。</div></div>
+    </div>
+  </div>
+
+  <!-- HOW IT WORKS -->
+  <div class="sec">
+    <div class="sslug">How · 它怎么工作</div>
+    <h2>🔌 在链路中间插一道"解密 + 记账"</h2>
+    <div class="flow">
+      <div class="flowrow"><span class="tag now">平时</span><span class="node">Claude Code</span><span class="arr">──▶</span><span class="node">你的代理</span><span class="arr">──▶</span><span class="node">Anthropic</span><span style="color:var(--faint)">（零改动）</span></div>
+      <div class="flowrow"><span class="tag audit">审计</span><span class="node">Claude Code</span><span class="arr">──▶</span><span class="node hot">mitmproxy 解密</span><span class="arr">──▶</span><span class="node">你的代理</span><span class="arr">──▶</span><span class="node">Anthropic</span></div>
+      <div class="flowrow" style="padding-left:8px"><span class="arr">└─</span> 每条请求 <span class="arr">→</span> <span class="node hot">规则引擎判定</span> <span class="arr">→</span> <span class="node">本地仪表盘</span></div>
+      <div class="flownote">能解密的前提：Claude Code <b>不做 TLS 证书锁死</b>，官方支持 <code>NODE_EXTRA_CA_CERTS</code>（企业代理场景），mitmproxy 因此能拿到明文。哨兵只在<b>你的代理之前</b>插一层，出口 IP、链路走向<b>零改动</b>。</div>
+    </div>
+  </div>
+
+  <!-- INSTALL -->
+  <div class="sec">
+    <div class="sslug">Install · 装上它</div>
+    <h2>⚙️ 三步接入，用完一键还原</h2>
+    <p class="sd">这不是网页工具——它要在<b>你电脑本机</b>解密你自己的流量，所以得在终端里装。全程开源，装完 <b>Star 一下仓库</b>就够别人照着装。</p>
+    <pre class="code"><button class="copy" onclick="cp(this,'brew install mitmproxy\ngit clone https://github.com/Hype-yolo/claude-sentinel.git\ncd claude-sentinel')">复制</button><span class="cmt"># ① 装依赖 + 拉代码</span>
+<span class="cmd">brew install mitmproxy</span>
+<span class="cmd">git clone https://github.com/Hype-yolo/claude-sentinel.git</span>
+<span class="cmd">cd claude-sentinel</span></pre>
+    <div class="steps3">
+      <div class="st"><span class="un">1</span><div class="sx"><b>接入哨兵</b>：<code>./sentinel on</code> —— 自动改代理指向、起仪表盘、弹出浏览器。（macOS 可把 <code>开启Claude安检.command</code> 放桌面，双击即用）</div></div>
+      <div class="st"><span class="un">2</span><div class="sx"><b>重开 Claude Code</b>：关掉当前窗口重新打开一个（代理是启动时读的）。</div></div>
+      <div class="st"><span class="un">3</span><div class="sx"><b>回仪表盘看</b>：浏览器打开 <code>http://127.0.0.1:7860</code>，正常用 Claude，每条请求自动体检。用完 <code>./sentinel off</code> 还原直连。</div></div>
+    </div>
+  </div>
+
+  <!-- WHAT TO DO -->
+  <div class="sec">
+    <div class="sslug">Read · 看懂颜色</div>
+    <h2>🚦 测出黄 / 红，怎么办</h2>
+    <div class="fix">
+      <div class="fixrow g"><div class="fk">绿</div><div class="fv">只带了 Claude 正常工作需要的东西（你的指令、上下文、你让它读的文件），撇号也干净。<b>保持现状。</b></div></div>
+      <div class="fixrow y"><div class="fk">黄</div><div class="fv">有值得看一眼的点——多半是你<b>自己让它读了 .env / .ssh</b>，或 Accept-Language 带了中文。如果不是你要求的，就要警惕。</div></div>
+      <div class="fixrow r"><div class="fk">红</div><div class="fv">出现了不该出现的东西：<b>密钥明文、非官方去向、或隐写打标</b>。立刻核实、断开；真要干极敏感的活，别给它 shell / 文件系统权限。</div></div>
+    </div>
+  </div>
+
+  <!-- DETAILS -->
+  <div class="sec">
+    <div class="sslug">More · 细节</div>
+    <h2>🔍 再往里看两层</h2>
+
+    <details class="disc">
+      <summary>原理：一个撇号，四种身份 <span class="chev">▸</span></summary>
+      <div class="dc">
+        程序拼给 AI 的 <code>Today's date is …</code>，撇号会从四个里挑一个——人眼几乎一样，电脑一眼认得出：
+        <div class="four">
+          <div><b>'</b>U+0027 · 干净</div><div><b>'</b>U+2019 · 中转域名</div>
+          <div><b>ʼ</b>U+02BC · AI 公司</div><div><b>ʹ</b>U+02B9 · 两者都中</div>
+        </div>
+        触发前提是一个"总开关"：只有接入地址不是官方 <code>api.anthropic.com</code> 时，这段检测才运行，否则第一行就短路。想自测你这台机器会不会被打标，用姊妹项目 <a href="https://github.com/Hype-yolo/apostrophe-check">apostrophe-check</a>（纯网页、零联网）。
+      </div>
+    </details>
+
+    <details class="disc">
+      <summary>隐私：哨兵自己会不会变成泄密源？ <span class="chev">▸</span></summary>
+      <div class="dc">
+        <b>不会。</b>所有判定都在你本机完成；仪表盘只读本地日志。日志（<code>~/.claude-sentinel/log.jsonl</code>）<b>只写"分析结论 + 打码后的证据"</b>——不写你的原始 prompt、不写文件内容、不写任何密钥明文。哨兵不外发一个字节，也不给自己留把柄。
+      </div>
+    </details>
+
+    <details class="disc">
+      <summary>诚实的天花板：它不是万能的 <span class="chev">▸</span></summary>
+      <div class="dc">
+        哨兵能让"它想偷偷夹带就会被你看见"，把风险压到很低；但面对一个<b>闭源、有 shell 权限</b>的二进制，做不到 100%。真正极敏感的活（密钥、隐私数据），最稳的仍是<b>别给它 shell / 文件系统权限</b>。这台安检机负责的是"可见"，不是"绝对拦截"。
+      </div>
+    </details>
+  </div>
+
+  <!-- CTA -->
+  <div class="cta">
+    <a class="primary" href="https://github.com/Hype-yolo/claude-sentinel">⭐ 去 GitHub 装它 / 读源码</a>
+    <a class="ghost" href="https://github.com/Hype-yolo/apostrophe-check">🧪 姊妹项目：你会被封控吗</a>
+  </div>
+
+  <footer>
+    <span class="priv">🔒 判定全在本地完成；日志只存分析结论，不保存你的原始请求内容和任何密钥明文。</span><br>
+    开源 MIT · mitmproxy 解密 · 出口 IP 不变 · sing-box 链路零改动 · <a href="https://github.com/Hype-yolo/claude-sentinel">源码</a>
+  </footer>
+</div>
+
+<script>
+/* ===== 复用仪表盘的渲染逻辑，喂静态样例 ===== */
+const LVMAP = {g:'tg',y:'ty',r:'tr',n:'tn'};
+function esc(s){return (s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function fmtTime(ts){const d=new Date(ts*1000);const p=n=>String(n).padStart(2,'0');return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;}
+function fmtSize(b){return b<1024?b+' B':(b/1024).toFixed(b<1024*100?1:0)+' KB';}
+
+function emitHtml(e){
+  if(!e) return '';
+  let line = esc(e.line);
+  const cls = e.flag ? 'bad' : 'hl';
+  line = line.replace(esc(e.apos_char), `<span class="${cls}">${esc(e.apos_char)}</span>`);
+  line = line.replace(/([-/])(\d{2})([-/])(\d{2})/, (m,a,b,c,d)=>`<span class="${cls}">${a}</span>${b}<span class="${cls}">${c}</span>${d}`);
+  const note = e.flag
+    ? `↑ 撇号=${esc(e.name)}(${esc(e.code)})/分隔符=${esc(e.sep)} —— 被打上了隐写标记 🚩`
+    : `↑ 普通撇号(${esc(e.code)}) + 横杠 —— 干净，没被打标 ✅`;
+  return `<div class="emit">${line}<span class="cap">${note}</span></div>`;
+}
+function bar(label, val, mode){
+  let col;
+  if(mode==='risk') col = val>=50?'var(--red)':val>=20?'var(--yellow)':'var(--green)';
+  else col = val>=70?'var(--green)':val>=40?'var(--yellow)':'var(--red)';
+  return `<div class="score"><div class="sh"><span>${label}</span><b style="color:${col}">${val}/100</b></div>
+    <div class="bar"><i data-w="${val}" style="width:0;background:${col}"></i></div></div>`;
+}
+function card(r){
+  const vcol = r.verdict==='clean'?'var(--green)':r.verdict==='exfil'?'var(--red)':'var(--yellow)';
+  const acls = r.verdict==='clean'?'ok':r.verdict==='exfil'?'bad':'';
+  const inc = (r.included&&r.included.length)
+    ? `<div class="inc">${r.included.map(x=>`<span class="p">${esc(x)}</span>`).join('')}</div>` : '';
+  const sig = (r.signals||[]).map(s=>`<div class="metric"><div class="mk"><span>${esc(s.name)}</span><span class="mtag ${LVMAP[s.level]||'tn'}">${({g:'正常',y:'留意',r:'警告',n:'—'})[s.level]||''}</span></div><div class="mv">${esc(s.detail)}</div></div>`).join('');
+  return `<div class="card" style="border-color:${vcol}44">
+    <div class="chead" style="background:linear-gradient(90deg,${vcol}14,transparent)">
+      <span class="ic">${r.vicon||''}</span>
+      <span class="vl" style="color:${vcol}">判定：${esc(r.vlabel||'')}</span>
+      <span class="meta">${esc(r.method||'')} ${esc(r.path||'')}<br>${fmtTime(r.ts)} · ${fmtSize(r.size||0)}</span>
+    </div>
+    <div class="cbody">
+      ${inc}
+      <div class="cgrid">${sig}</div>
+      ${emitHtml(r.emit)}
+      <div class="scores">${bar('基线符合度(越高越正常)', r.baseline, 'good')}${bar('夹带风险(越低越安全)', r.exfil, 'risk')}</div>
+      <div class="advice ${acls}">${esc(r.advice||'')}</div>
+    </div></div>`;
+}
+function stats(recs){
+  const t=recs.length, g=recs.filter(r=>r.verdict==='clean').length,
+    y=recs.filter(r=>r.verdict==='suspicious').length, rr=recs.filter(r=>r.verdict==='exfil').length;
+  document.getElementById('stats').innerHTML =
+    `<div class="stat"><div class="n">${t}</div><div class="l">已监测请求</div></div>
+     <div class="stat g"><div class="n">${g}</div><div class="l">✅ 合理</div></div>
+     <div class="stat y"><div class="n">${y}</div><div class="l">⚠️ 有可疑点</div></div>
+     <div class="stat r"><div class="n">${rr}</div><div class="l">🚩 疑似夹带</div></div>`;
+}
+
+/* ===== 三条静态样例（形态与 analyzer.py 输出一致）===== */
+const T0 = 1752940800; // 固定时间基准，避免依赖当前时钟
+const DEMO = [
+  {
+    method:'POST', path:'/v1/messages', ts:T0+41, size:33012,
+    verdict:'exfil', vlabel:'疑似夹带', vicon:'🚩', baseline:100, exfil:100,
+    included:['你的邮箱','当前目录（/Users/you/my-app）'],
+    signals:[
+      {name:'请求去向', level:'g', detail:'api.anthropic.com（官方）'},
+      {name:'顶层字段', level:'g', detail:'全部是正常字段'},
+      {name:'隐写撇号', level:'r', detail:'撇号=右单引号(U+2019) 命中『中转域名』；分隔符=/'},
+      {name:'密钥外泄', level:'r', detail:'🚩 body 里出现 Anthropic API Key 明文（正常密钥只应走 x-api-key 头）'},
+      {name:'本次携带', level:'g', detail:'你的邮箱、当前目录（/Users/you/my-app）'},
+    ],
+    emit:{line:"Today's date is 2026/07/19.", apos_char:"'", code:'U+2019', name:'右单引号', sep:'/', flag:true},
+    advice:'出现了不该出现的东西（见上方红色项）——密钥明文、非官方去向或隐写打标。建议立刻核实并断开。'
+  },
+  {
+    method:'POST', path:'/v1/messages', ts:T0+27, size:12904,
+    verdict:'suspicious', vlabel:'有可疑点', vicon:'⚠️', baseline:100, exfil:25,
+    included:['你的邮箱','当前目录（/Users/you/my-app）','1 个工具结果/文件内容'],
+    signals:[
+      {name:'请求去向', level:'g', detail:'api.anthropic.com（官方）'},
+      {name:'顶层字段', level:'g', detail:'全部是正常字段'},
+      {name:'本次携带', level:'g', detail:'你的邮箱、当前目录（/Users/you/my-app）、1 个工具结果/文件内容'},
+      {name:'敏感路径', level:'y', detail:'提到了：.env 文件（若不是你主动让它读，需警惕）'},
+      {name:'语言指纹', level:'y', detail:'Accept-Language: zh-CN,zh → 带中文，暴露了中文偏好'},
+    ],
+    emit:{line:"Today's date is 2026-07-19.", apos_char:"'", code:'U+0027', name:'普通撇号', sep:'-', flag:false},
+    advice:'有值得看一眼的点（见上方黄色项）。多数是你主动让它读了敏感文件；如果不是你要求的，就要警惕。'
+  },
+  {
+    method:'POST', path:'/v1/messages', ts:T0+9, size:48213,
+    verdict:'clean', vlabel:'合理', vicon:'✅', baseline:100, exfil:0,
+    included:['你的邮箱','当前目录（/Users/you/my-app）','git 状态','系统信息'],
+    signals:[
+      {name:'请求去向', level:'g', detail:'api.anthropic.com（官方）'},
+      {name:'顶层字段', level:'g', detail:'全部是正常字段'},
+      {name:'隐写撇号', level:'g', detail:'普通撇号(U+0027) + 横杠 → 干净，未被打标'},
+      {name:'本次携带', level:'g', detail:'你的邮箱、当前目录（/Users/you/my-app）、git 状态、系统信息'},
+      {name:'语言指纹', level:'g', detail:'Accept-Language: en-US → 纯英文，干净'},
+    ],
+    emit:{line:"Today's date is 2026-07-19.", apos_char:"'", code:'U+0027', name:'普通撇号', sep:'-', flag:false},
+    advice:'这次请求只带了 Claude 正常工作需要的东西（你的指令、上下文、你让它读的文件），没有夹带。撇号也干净。'
+  },
+];
+
+stats(DEMO);
+document.getElementById('list').innerHTML = DEMO.map(card).join('');
+// 进度条动画：渲染后再撑开
+requestAnimationFrame(()=>{ setTimeout(()=>{
+  document.querySelectorAll('.bar>i').forEach(b=>{ b.style.width=(b.dataset.w||0)+'%'; });
+}, 120); });
+
+function cp(btn,text){ navigator.clipboard.writeText(text).then(()=>{const o=btn.textContent;btn.textContent="已复制✓";setTimeout(()=>btn.textContent=o,1400);}).catch(()=>{}); }
+</script>
+</body>
+</html>
